@@ -435,14 +435,18 @@ export async function getUserStats(clerkId: string): Promise<UserStats> {
   }
 }
 
-export async function sendAssistantMessage(message: string): Promise<string> {
+export async function sendAssistantMessage(message: string, sessionId?: string): Promise<string> {
   return startSpan({ op: "http.client", name: "POST /api/assistant/chat" }, async (span) => {
     span.setAttribute("assistant.prompt_length", message.length);
     const startTime = Date.now();
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (sessionId) {
+        headers.Authorization = `Bearer ${sessionId}`;
+      }
       const res = await fetch(`${API_BASE_URL}/api/assistant/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ message }),
       });
       span.setAttribute("http.response.status_code", res.status);
@@ -478,14 +482,14 @@ export interface AssistantMessageItem {
   createdAt?: string;
 }
 
-export async function getAssistantMessages(clerkId: string): Promise<AssistantMessageItem[]> {
+export async function getAssistantMessages(sessionId: string): Promise<AssistantMessageItem[]> {
+  if (!sessionId) return [];
   return startSpan({ op: "http.client", name: "GET /api/assistant/messages" }, async (span) => {
-    span.setAttribute("user.id", clerkId);
     const startTime = Date.now();
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/assistant/messages?clerkId=${encodeURIComponent(clerkId)}`
-      );
+      const res = await fetch(`${API_BASE_URL}/api/assistant/messages`, {
+        headers: { Authorization: `Bearer ${sessionId}` },
+      });
       span.setAttribute("http.response.status_code", res.status);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -508,15 +512,15 @@ export async function getAssistantMessages(clerkId: string): Promise<AssistantMe
   });
 }
 
-export async function deleteAssistantMessages(clerkId: string): Promise<boolean> {
+export async function deleteAssistantMessages(sessionId: string): Promise<boolean> {
+  if (!sessionId) return false;
   return startSpan({ op: "http.client", name: "DELETE /api/assistant/messages" }, async (span) => {
-    span.setAttribute("user.id", clerkId);
     const startTime = Date.now();
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/assistant/messages?clerkId=${encodeURIComponent(clerkId)}`,
-        { method: "DELETE" }
-      );
+      const res = await fetch(`${API_BASE_URL}/api/assistant/messages`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${sessionId}` },
+      });
       span.setAttribute("http.response.status_code", res.status);
       if (!res.ok) {
         logger.error("Failed to delete assistant messages", {
@@ -555,7 +559,7 @@ export function streamAssistantMessage(
     onComplete: (fullText: string) => void;
     onError?: (error: Error) => void;
   },
-  clerkId?: string
+  sessionId?: string
 ): () => void {
   let cancelActiveRequest = () => {};
 
@@ -618,6 +622,9 @@ export function streamAssistantMessage(
         xhr.open("POST", `${API_BASE_URL}/api/assistant/chat/stream`);
         xhr.setRequestHeader("Content-Type", "application/json");
         xhr.setRequestHeader("Accept", "text/event-stream");
+        if (sessionId) {
+          xhr.setRequestHeader("Authorization", `Bearer ${sessionId}`);
+        }
         xhr.timeout = 45000;
 
         const flushIncrementalResponse = () => {
@@ -683,7 +690,7 @@ export function streamAssistantMessage(
           }
         };
 
-        xhr.send(JSON.stringify({ message, clerkId }));
+        xhr.send(JSON.stringify({ message }));
       })
   ).catch(() => {});
 

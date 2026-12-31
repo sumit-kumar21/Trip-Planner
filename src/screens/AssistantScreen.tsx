@@ -115,7 +115,7 @@ export const AssistantScreen: React.FC = () => {
     let isMounted = true;
 
     const loadHistory = async () => {
-      if (!user?.clerkId) {
+      if (!user?.sessionId) {
         setMessages([WELCOME_MESSAGE]);
         setIsLoadingHistory(false);
         return;
@@ -123,7 +123,7 @@ export const AssistantScreen: React.FC = () => {
 
       setIsLoadingHistory(true);
       try {
-        const saved = await getAssistantMessages(user.clerkId);
+        const saved = await getAssistantMessages(user.sessionId);
         if (isMounted) {
           setMessages([WELCOME_MESSAGE, ...saved]);
         }
@@ -138,7 +138,7 @@ export const AssistantScreen: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [user?.clerkId]);
+  }, [user?.sessionId]);
 
   useEffect(() => {
     const showSub = Keyboard.addListener(
@@ -228,7 +228,7 @@ export const AssistantScreen: React.FC = () => {
           }
         },
       },
-      user?.clerkId
+      user?.sessionId
     );
   };
 
@@ -236,8 +236,8 @@ export const AssistantScreen: React.FC = () => {
     if (isDeleting || isStreaming) return;
     setIsDeleting(true);
     try {
-      if (user?.clerkId) {
-        const ok = await deleteAssistantMessages(user.clerkId);
+      if (user?.sessionId) {
+        const ok = await deleteAssistantMessages(user.sessionId);
         if (!ok) {
           Alert.alert("Delete Failed", "Could not delete chat messages. Please try again.");
           return;

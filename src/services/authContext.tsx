@@ -213,7 +213,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // 1. Listen for incoming deep links when app is running in background/foreground
     const subscription = Linking.addEventListener("url", ({ url }) => {
-      console.log("🔗 Incoming deep link URL:", url);
+      console.log("🔗 Incoming deep link URL:", url?.split("?")[0]);
       if (url && url.startsWith("tripplanner://")) {
         processCallbackUrl(url);
       }
@@ -222,7 +222,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // 2. Check if app was cold-launched from an OAuth deep link
     Linking.getInitialURL().then((initialUrl) => {
       if (initialUrl && initialUrl.startsWith("tripplanner://")) {
-        console.log("🔗 Cold-launched deep link URL:", initialUrl);
+        console.log("🔗 Cold-launched deep link URL:", initialUrl.split("?")[0]);
         processCallbackUrl(initialUrl);
       }
     });
@@ -251,7 +251,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           hasBackButton: true,
         });
 
-        console.log("[OAuth] InAppBrowser result:", authResult);
+        console.log("[OAuth] InAppBrowser result:", authResult.type);
         if (authResult.type === "success" && authResult.url) {
           await processCallbackUrl(authResult.url);
         } else if (authResult.type === "cancel" || authResult.type === "dismiss") {

@@ -70,18 +70,37 @@ function getGeminiTextModel() {
         },
     });
 }
+const MAX_GENAI_CONTENT_CHARS = 2000;
+function isGenAIContentCaptureEnabled() {
+    return process.env.SENTRY_GENAI_CAPTURE_CONTENT === "true";
+}
+function sanitizeGenAIText(text) {
+    const redacted = text
+        .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]")
+        .replace(/\bBearer\s+[A-Za-z0-9._-]+\b/gi, "Bearer [REDACTED_TOKEN]")
+        .replace(/\b(?:sk|pk)_(?:test|live)_[A-Za-z0-9]+\b/g, "[REDACTED_KEY]")
+        .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED_KEY]");
+    if (redacted.length <= MAX_GENAI_CONTENT_CHARS) {
+        return redacted;
+    }
+    return `${redacted.slice(0, MAX_GENAI_CONTENT_CHARS)}...[truncated]`;
+}
 function setGenAIResponseAttributes(span, outputText, usageMetadata, responseModel) {
     const modelName = responseModel || exports.GEMINI_MODEL_NAME;
     const attrs = {
         "gen_ai.response.model": modelName,
-        "gen_ai.response.text": outputText,
-        "gen_ai.output.messages": JSON.stringify([
+        "gen_ai.response.output_length": outputText.length,
+    };
+    if (isGenAIContentCaptureEnabled()) {
+        const safeOutput = sanitizeGenAIText(outputText);
+        attrs["gen_ai.response.text"] = safeOutput;
+        attrs["gen_ai.output.messages"] = JSON.stringify([
             {
                 role: "assistant",
-                parts: [{ type: "text", content: outputText }],
+                parts: [{ type: "text", content: safeOutput }],
             },
-        ]),
-    };
+        ]);
+    }
     if (usageMetadata) {
         if (typeof usageMetadata.promptTokenCount === "number") {
             attrs["gen_ai.usage.input_tokens"] = usageMetadata.promptTokenCount;
@@ -100,14 +119,18 @@ function buildGenAIStartAttributes(input, isAgentSpan) {
         "gen_ai.system": "gcp.gemini",
         "gen_ai.request.model": exports.GEMINI_MODEL_NAME,
         "gen_ai.operation.name": isAgentSpan ? "invoke_agent" : "chat",
-        "gen_ai.system_instructions": JSON.stringify([
-            { type: "text", content: input.systemInstruction },
-        ]),
-        "gen_ai.input.messages": JSON.stringify([
-            { role: "user", content: input.userPrompt },
-        ]),
+        "gen_ai.request.input_length": input.userPrompt.length,
+        "gen_ai.request.system_length": input.systemInstruction.length,
         "sentry.sdk_meta.gen_ai.input.messages.original_length": 1,
     };
+    if (isGenAIContentCaptureEnabled()) {
+        base["gen_ai.system_instructions"] = JSON.stringify([
+            { type: "text", content: sanitizeGenAIText(input.systemInstruction) },
+        ]);
+        base["gen_ai.input.messages"] = JSON.stringify([
+            { role: "user", content: sanitizeGenAIText(input.userPrompt) },
+        ]);
+    }
     if (isAgentSpan) {
         base["gen_ai.agent.name"] = input.agentName;
     }

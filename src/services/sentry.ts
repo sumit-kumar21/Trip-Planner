@@ -49,12 +49,29 @@ export const SentryTracker = {
 
       integrations: [
         navigationIntegration,
-        Sentry.mobileReplayIntegration({
-          maskAllImages: false,
-          maskAllText: false,
-          maskAllVectors: false,
-        }),
+        Sentry.mobileReplayIntegration(),
       ],
+
+      beforeBreadcrumb: (breadcrumb) => {
+        const scrubSessionIds = (value: string) =>
+          value
+            .replace(/created_session_id=[^&\s]+/gi, "created_session_id=[REDACTED]")
+            .replace(/sess_[A-Za-z0-9_-]+/g, "sess_[REDACTED]");
+
+        if (typeof breadcrumb.message === "string") {
+          breadcrumb.message = scrubSessionIds(breadcrumb.message);
+        }
+        if (breadcrumb.data && typeof breadcrumb.data === "object") {
+          const sanitizedData: Record<string, unknown> = { ...breadcrumb.data };
+          for (const [k, v] of Object.entries(sanitizedData)) {
+            if (typeof v === "string") {
+              sanitizedData[k] = scrubSessionIds(v);
+            }
+          }
+          breadcrumb.data = sanitizedData;
+        }
+        return breadcrumb;
+      },
 
       // Structured Logs
       enableLogs: true,

@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.assistantRouter = void 0;
 const express_1 = require("express");
+const backend_1 = require("@clerk/backend");
 const Sentry = __importStar(require("@sentry/node"));
 const drizzle_orm_1 = require("drizzle-orm");
 const index_js_1 = require("../db/index.js");
@@ -47,6 +48,51 @@ const ASSISTANT_SYSTEM_INSTRUCTION = "You are a knowledgeable, friendly, and ent
 function buildAssistantPrompt(message) {
     return `${ASSISTANT_SYSTEM_INSTRUCTION} User question: "${message}"`;
 }
+function extractBearerCredential(req) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+        const token = authHeader.slice(7).trim();
+        if (token)
+            return token;
+    }
+    const sessionHeader = req.headers["x-clerk-session-id"];
+    if (typeof sessionHeader === "string" && sessionHeader.trim()) {
+        return sessionHeader.trim();
+    }
+    return null;
+}
+async function requireAssistantAuth(req, res, next) {
+    const secretKey = process.env.CLERK_SECRET_KEY;
+    if (!secretKey) {
+        return res.status(500).json({ error: "CLERK_SECRET_KEY is not configured" });
+    }
+    const credential = extractBearerCredential(req);
+    if (!credential) {
+        return res.status(401).json({ error: "Authentication required" });
+    }
+    try {
+        if (/^sess_[A-Za-z0-9_-]+$/.test(credential)) {
+            const clerk = (0, backend_1.createClerkClient)({ secretKey });
+            const session = await clerk.sessions.getSession(credential);
+            if (session.status !== "active" || !session.userId) {
+                return res.status(401).json({ error: "Clerk session is not active" });
+            }
+            req.clerkId = session.userId;
+            return next();
+        }
+        const payload = await (0, backend_1.verifyToken)(credential, { secretKey });
+        if (!payload?.sub) {
+            return res.status(401).json({ error: "Invalid authentication token" });
+        }
+        req.clerkId = payload.sub;
+        return next();
+    }
+    catch (err) {
+        console.warn("Assistant authentication failed:", err?.message);
+        return res.status(401).json({ error: "Invalid or expired authentication credential" });
+    }
+}
+exports.assistantRouter.use(requireAssistantAuth);
 async function saveAssistantTurn(clerkId, userMessage, aiMessage) {
     if (!clerkId || !userMessage.trim() || !aiMessage.trim())
         return;
@@ -80,9 +126,9 @@ async function saveAssistantTurn(clerkId, userMessage, aiMessage) {
 }
 exports.assistantRouter.get("/messages", async (req, res) => {
     try {
-        const clerkId = req.query.clerkId ? String(req.query.clerkId).trim() : "";
+        const clerkId = req.clerkId;
         if (!clerkId) {
-            return res.status(400).json({ error: "clerkId is required" });
+            return res.status(401).json({ error: "Authentication required" });
         }
         const rows = await index_js_1.db
             .select({
@@ -104,10 +150,9 @@ exports.assistantRouter.get("/messages", async (req, res) => {
 });
 exports.assistantRouter.delete("/messages", async (req, res) => {
     try {
-        const rawClerkId = req.query.clerkId ?? req.body?.clerkId;
-        const clerkId = rawClerkId ? String(rawClerkId).trim() : "";
+        const clerkId = req.clerkId;
         if (!clerkId) {
-            return res.status(400).json({ error: "clerkId is required" });
+            return res.status(401).json({ error: "Authentication required" });
         }
         const deleted = await index_js_1.db
             .delete(schema_js_1.assistantMessages)
@@ -122,14 +167,14 @@ exports.assistantRouter.delete("/messages", async (req, res) => {
     }
 });
 exports.assistantRouter.post("/chat", async (req, res) => {
-    const { message, clerkId } = req.body || {};
+    const { message } = req.body || {};
+    const clerkId = req.clerkId;
     try {
         console.log(`\n🤖 [AI Assistant] Received Question: "${message}"`);
         if (!message || !String(message).trim()) {
             return res.status(400).json({ error: "Message is required" });
         }
         const trimmedMessage = String(message).trim();
-        const safeClerkId = clerkId ? String(clerkId).trim() : undefined;
         const model = (0, gemini_js_1.getGeminiTextModel)();
         if (model) {
             console.log(`✨ [AI Assistant] Querying Gemini model (${gemini_js_1.GEMINI_MODEL_NAME})...`);
@@ -155,12 +200,12 @@ exports.assistantRouter.post("/chat", async (req, res) => {
                 (0, gemini_js_1.setGenAIResponseAttributes)(agentSpan, text, usage, modelVersion);
                 return text;
             }));
-            await saveAssistantTurn(safeClerkId, trimmedMessage, reply);
+            await saveAssistantTurn(clerkId, trimmedMessage, reply);
             console.log(`✅ [AI Assistant] Gemini Answer Generated successfully! (${reply.length} chars)\n`);
             return res.json({ reply });
         }
         console.log(`⚠️ [AI Assistant] Gemini model not configured, returning default advice.`);
-        await saveAssistantTurn(safeClerkId, trimmedMessage, ASSISTANT_FALLBACK_REPLY);
+        await saveAssistantTurn(clerkId, trimmedMessage, ASSISTANT_FALLBACK_REPLY);
         return res.json({ reply: ASSISTANT_FALLBACK_REPLY });
     }
     catch (error) {
@@ -170,12 +215,12 @@ exports.assistantRouter.post("/chat", async (req, res) => {
     }
 });
 exports.assistantRouter.post("/chat/stream", async (req, res) => {
-    const { message, clerkId } = req.body || {};
+    const { message } = req.body || {};
+    const clerkId = req.clerkId;
     if (!message || !String(message).trim()) {
         return res.status(400).json({ error: "Message is required" });
     }
     const trimmedMessage = String(message).trim();
-    const safeClerkId = clerkId ? String(clerkId).trim() : undefined;
     console.log(`\n🤖 [AI Assistant Stream] Received Question: "${trimmedMessage}"`);
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Content-Encoding", "identity");
@@ -216,7 +261,7 @@ exports.assistantRouter.post("/chat/stream", async (req, res) => {
                 if (!model) {
                     fullReply = ASSISTANT_FALLBACK_REPLY;
                     writeEvent({ chunk: ASSISTANT_FALLBACK_REPLY });
-                    await saveAssistantTurn(safeClerkId, trimmedMessage, fullReply);
+                    await saveAssistantTurn(clerkId, trimmedMessage, fullReply);
                     writeEvent({ done: true });
                     res.end();
                     return;
@@ -237,7 +282,7 @@ exports.assistantRouter.post("/chat/stream", async (req, res) => {
                 (0, gemini_js_1.setGenAIResponseAttributes)(llmSpan, fullReply, usage, modelVersion);
                 (0, gemini_js_1.setGenAIResponseAttributes)(agentSpan, fullReply, usage, modelVersion);
                 if (fullReply.trim()) {
-                    await saveAssistantTurn(safeClerkId, trimmedMessage, fullReply);
+                    await saveAssistantTurn(clerkId, trimmedMessage, fullReply);
                 }
                 if (!clientDisconnected) {
                     writeEvent({ done: true });
