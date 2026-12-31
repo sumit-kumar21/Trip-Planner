@@ -3,8 +3,12 @@ import { db } from "../db/index.js";
 import { trips, users } from "../db/schema.js";
 import { eq, desc } from "drizzle-orm";
 import { inngest } from "../inngest/client.js";
-import { processTripGenerationDirect } from "../inngest/functions.js";
-import { getDestinationCover, uploadTripCoverToImageKit } from "../lib/imagekit.js";
+import { ensureTripBudgetAndStays, processTripGenerationDirect } from "../inngest/functions.js";
+import {
+  deleteImageFromImageKitByUrl,
+  getDestinationCover,
+  uploadTripCoverToImageKit,
+} from "../lib/imagekit.js";
 
 export const tripsRouter = Router();
 
@@ -159,7 +163,8 @@ tripsRouter.get("/:id", async (req, res) => {
       return res.status(404).json({ error: "Trip not found" });
     }
 
-    const updatedTrip = await ensureTripCoverImage(trip);
+    const tripWithCover = await ensureTripCoverImage(trip);
+    const updatedTrip = await ensureTripBudgetAndStays(tripWithCover);
     return res.json({ trip: updatedTrip });
   } catch (error: any) {
     console.error("Error fetching trip:", error);
@@ -184,7 +189,24 @@ tripsRouter.get("/", async (req, res) => {
         });
 
     const userTrips = await query;
-    const updatedTrips = await Promise.all(userTrips.map((t) => ensureTripCoverImage(t)));
+    const updatedTrips = await Promise.all(
+      userTrips.map(async (t) => {
+        const withCover = await ensureTripCoverImage(t);
+        const withBudget = await ensureTripBudgetAndStays(withCover);
+        if (
+          withBudget.budgetBreakdown?.totalPerPerson &&
+          withBudget.totalEstimatedCost !== withBudget.budgetBreakdown.totalPerPerson
+        ) {
+          const syncedTotal = withBudget.budgetBreakdown.totalPerPerson;
+          await db
+            .update(trips)
+            .set({ totalEstimatedCost: syncedTotal })
+            .where(eq(trips.id, withBudget.id));
+          return { ...withBudget, totalEstimatedCost: syncedTotal };
+        }
+        return withBudget;
+      })
+    );
     return res.json({ trips: updatedTrips });
   } catch (error: any) {
     return res.status(500).json({ error: "Failed to fetch trips", details: error.message });
@@ -215,18 +237,20 @@ tripsRouter.post("/:id/refine", async (req, res) => {
   }
 });
 
-// 6. Delete a trip by ID (cascades to itinerary_days & activities)
+// 6. Delete a trip by ID (cascades to itinerary_days & activities, and cleans up ImageKit cover)
 tripsRouter.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
     const deleted = await db
       .delete(trips)
       .where(eq(trips.id, id))
-      .returning({ id: trips.id });
+      .returning({ id: trips.id, coverImageUrl: trips.coverImageUrl });
 
     if (!deleted.length) {
       return res.status(404).json({ error: "Trip not found" });
     }
+
+    await deleteImageFromImageKitByUrl(deleted[0].coverImageUrl);
 
     return res.json({ success: true, deletedId: deleted[0].id });
   } catch (error: any) {
@@ -243,7 +267,7 @@ tripsRouter.patch("/:id/cover", async (req, res) => {
 
     const existing = await db.query.trips.findFirst({
       where: eq(trips.id, id),
-      columns: { id: true, destination: true },
+      columns: { id: true, destination: true, coverImageUrl: true },
     });
 
     if (!existing) {
@@ -259,6 +283,10 @@ tripsRouter.patch("/:id/cover", async (req, res) => {
           updatedAt: new Date(),
         })
         .where(eq(trips.id, id));
+
+      if (existing.coverImageUrl && existing.coverImageUrl !== defaultUrl) {
+        await deleteImageFromImageKitByUrl(existing.coverImageUrl);
+      }
 
       return res.json({ success: true, coverImageUrl: defaultUrl });
     }
@@ -282,6 +310,10 @@ tripsRouter.patch("/:id/cover", async (req, res) => {
         updatedAt: new Date(),
       })
       .where(eq(trips.id, id));
+
+    if (existing.coverImageUrl && existing.coverImageUrl !== optimizedUrl) {
+      await deleteImageFromImageKitByUrl(existing.coverImageUrl);
+    }
 
     return res.json({ success: true, coverImageUrl: optimizedUrl });
   } catch (error: any) {

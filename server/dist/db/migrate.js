@@ -38,6 +38,11 @@ async function migrate() {
       updated_at TIMESTAMP DEFAULT NOW() NOT NULL
     );
   `);
+    await index_js_1.db.execute((0, drizzle_orm_1.sql) `
+    ALTER TABLE trips
+    ADD COLUMN IF NOT EXISTS budget_breakdown JSONB,
+    ADD COLUMN IF NOT EXISTS accommodations JSONB;
+  `);
     console.log("✅ trips table ready");
     await index_js_1.db.execute((0, drizzle_orm_1.sql) `
     CREATE TABLE IF NOT EXISTS itinerary_days (
@@ -67,6 +72,21 @@ async function migrate() {
     );
   `);
     console.log("✅ activities table ready");
+    await index_js_1.db.execute((0, drizzle_orm_1.sql) `
+    CREATE TABLE IF NOT EXISTS assistant_messages (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+      clerk_id VARCHAR(255) NOT NULL,
+      sender VARCHAR(20) NOT NULL,
+      text TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW() NOT NULL
+    );
+  `);
+    await index_js_1.db.execute((0, drizzle_orm_1.sql) `
+    CREATE INDEX IF NOT EXISTS idx_assistant_messages_clerk_created
+    ON assistant_messages (clerk_id, created_at);
+  `);
+    console.log("✅ assistant_messages table ready");
     console.log("🎉 All tables synchronized with Neon Postgres!");
 }
 migrate()

@@ -1,6 +1,6 @@
 import React from "react";
 import { View, ActivityIndicator } from "react-native";
-import { NavigationContainer } from "@react-navigation/native";
+import { NavigationContainer, createNavigationContainerRef } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { BottomTabNavigator } from "./BottomTabNavigator";
 import { TripDetailsScreen } from "../screens/TripDetailsScreen";
@@ -8,6 +8,7 @@ import { PlanTripModal } from "../screens/PlanTripModal";
 import { GeneratingTripScreen } from "../screens/GeneratingTripScreen";
 import { AuthScreen } from "../screens/AuthScreen";
 import { useAuth } from "../services/authContext";
+import { navigationIntegration } from "../services/sentry";
 import { theme } from "../theme";
 
 export type RootStackParamList = {
@@ -19,6 +20,7 @@ export type RootStackParamList = {
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 export const RootNavigator: React.FC = () => {
   const { isAuthenticated, isInitialLoading } = useAuth();
@@ -32,7 +34,12 @@ export const RootNavigator: React.FC = () => {
   }
 
   return (
-    <NavigationContainer>
+    <NavigationContainer
+      ref={navigationRef}
+      onReady={() => {
+        navigationIntegration.registerNavigationContainer(navigationRef);
+      }}
+    >
       <Stack.Navigator screenOptions={{ headerShown: false }}>
         {!isAuthenticated ? (
           <Stack.Screen name="Auth" component={AuthScreen} />

@@ -259,7 +259,7 @@ export const HomeScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
                   <View style={styles.tripCardCostRow}>
                     <Wallet size={16} color={theme.colors.textSecondary} />
                     <Text style={styles.tripCardCost}>
-                      Est. ${item.totalEstimatedCost} / person
+                      Est. ${item.budgetBreakdown?.totalPerPerson || item.totalEstimatedCost} / person
                     </Text>
                   </View>
                   <View style={styles.tripCardViewRow}>

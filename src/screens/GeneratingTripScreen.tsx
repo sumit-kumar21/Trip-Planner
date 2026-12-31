@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, Image, Dimensions, Animated, Easing } from "rea
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Search, Map as MapIcon, Sparkles } from "lucide-react-native";
 import { API_BASE_URL } from "../services/api";
+import { logger } from "../services/sentry";
 
 const { width } = Dimensions.get("window");
 const PLANNING_MAP_IMAGE = require("../assets/images/planning-map.png");
@@ -86,6 +87,7 @@ export const GeneratingTripScreen: React.FC<{ navigation: any; route: any }> = (
   useEffect(() => {
     let isMounted = true;
     let pollCount = 0;
+    const pollStartedAt = Date.now();
 
     const checkStatus = async () => {
       try {
@@ -94,6 +96,15 @@ export const GeneratingTripScreen: React.FC<{ navigation: any; route: any }> = (
         if (res.ok) {
           const data = await res.json();
           if (data.status === "completed" || data.status === "failed") {
+            const logFn = data.status === "failed" ? logger.error : logger.info;
+            logFn("Trip generation polling finished", {
+              trip_id: tripId,
+              destination,
+              duration_days: durationDays,
+              status: data.status,
+              poll_count: pollCount,
+              wait_duration_ms: Date.now() - pollStartedAt,
+            });
             if (isMounted) {
               setActiveStep(2);
               navigation.replace("TripDetails", {
@@ -104,12 +115,23 @@ export const GeneratingTripScreen: React.FC<{ navigation: any; route: any }> = (
             return;
           }
         }
-      } catch (err) {
-        console.warn("Status poll notice:", err);
+      } catch (err: any) {
+        logger.warn("Trip status poll error", {
+          trip_id: tripId,
+          poll_count: pollCount,
+          error_message: err?.message || "Network error",
+        });
       }
 
       // Wait up to ~40 seconds for Gemini + DB persistence before falling through
       if (pollCount >= 20) {
+        logger.warn("Trip generation polling timed out", {
+          trip_id: tripId,
+          destination,
+          duration_days: durationDays,
+          poll_count: pollCount,
+          wait_duration_ms: Date.now() - pollStartedAt,
+        });
         if (isMounted) {
           navigation.replace("TripDetails", {
             id: tripId,

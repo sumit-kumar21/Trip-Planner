@@ -36,9 +36,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+require("./instrument.js");
 const express_1 = __importDefault(require("express"));
 const cors_1 = __importDefault(require("cors"));
-const dotenv = __importStar(require("dotenv"));
 const Sentry = __importStar(require("@sentry/node"));
 const express_2 = require("inngest/express");
 const client_js_1 = require("./inngest/client.js");
@@ -50,15 +50,6 @@ const assistant_js_1 = require("./routes/assistant.js");
 const auth_js_1 = require("./routes/auth.js");
 const webhooks_js_1 = require("./routes/webhooks.js");
 const functions_js_1 = require("./inngest/functions.js");
-dotenv.config();
-// Sentry Observability
-if (process.env.SENTRY_DSN) {
-    Sentry.init({
-        dsn: process.env.SENTRY_DSN,
-        tracesSampleRate: 1.0,
-    });
-    console.log("🛡️ Sentry initialized for Backend API");
-}
 const app = (0, express_1.default)();
 const PORT = process.env.PORT || 3000;
 // Middleware
@@ -119,6 +110,9 @@ app.use("/api/assistant", assistant_js_1.assistantRouter);
 app.use("/api/auth", auth_js_1.authRouter);
 app.use("/api/webhooks", webhooks_js_1.webhooksRouter);
 // Global Error Handler
+if (process.env.SENTRY_DSN) {
+    Sentry.setupExpressErrorHandler(app);
+}
 app.use((err, _req, res, _next) => {
     console.error("Unhandled server error:", err);
     if (process.env.SENTRY_DSN) {

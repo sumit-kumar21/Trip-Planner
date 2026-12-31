@@ -1,5 +1,22 @@
-import { pgTable, uuid, varchar, text, integer, timestamp, numeric } from "drizzle-orm/pg-core";
+import { pgTable, uuid, varchar, text, integer, timestamp, numeric, jsonb } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
+
+export interface BudgetBreakdownItem {
+  category: string;
+  description: string;
+  amount: number;
+}
+
+export interface BudgetBreakdown {
+  totalPerPerson: number;
+  items: BudgetBreakdownItem[];
+}
+
+export interface AccommodationRecommendation {
+  name: string;
+  pricePerNight: number;
+  description: string;
+}
 
 export const users = pgTable("users", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -25,6 +42,8 @@ export const trips = pgTable("trips", {
   interests: text("interests").array(),
   totalEstimatedCost: integer("total_estimated_cost").default(0),
   currency: varchar("currency", { length: 10 }).default("USD"),
+  budgetBreakdown: jsonb("budget_breakdown").$type<BudgetBreakdown>(),
+  accommodations: jsonb("accommodations").$type<AccommodationRecommendation[]>(),
   coverImageUrl: text("cover_image_url"),
   status: varchar("status", { length: 50 }).notNull().default("generating"),
   errorMessage: text("error_message"),
@@ -56,9 +75,26 @@ export const activities = pgTable("activities", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
+export const assistantMessages = pgTable("assistant_messages", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+  clerkId: varchar("clerk_id", { length: 255 }).notNull(),
+  sender: varchar("sender", { length: 20 }).notNull(), // user | ai
+  text: text("text").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
 // Relations
 export const usersRelations = relations(users, ({ many }) => ({
   trips: many(trips),
+  assistantMessages: many(assistantMessages),
+}));
+
+export const assistantMessagesRelations = relations(assistantMessages, ({ one }) => ({
+  user: one(users, {
+    fields: [assistantMessages.userId],
+    references: [users.id],
+  }),
 }));
 
 export const tripsRelations = relations(trips, ({ one, many }) => ({

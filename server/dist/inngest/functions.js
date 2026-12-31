@@ -1,7 +1,42 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.syncUserFunction = exports.syncUserDeleted = exports.syncUserUpdated = exports.syncUserCreated = exports.tripRefineFunction = exports.tripGenerateFunction = void 0;
+exports.ensureTripBudgetAndStays = ensureTripBudgetAndStays;
 exports.processTripGenerationDirect = processTripGenerationDirect;
+const Sentry = __importStar(require("@sentry/node"));
 const client_js_1 = require("./client.js");
 const index_js_1 = require("../db/index.js");
 const schema_js_1 = require("../db/schema.js");
@@ -109,6 +144,95 @@ function sanitizeActivityCoords(rawLat, rawLng, center, dayNumber, slotIndex) {
     }
     return { latitude: null, longitude: null };
 }
+function createFallbackBudgetAndStays(destination, durationDays, budgetLevel) {
+    const shortDest = destination.split(",")[0].trim();
+    const nights = Math.max(1, durationDays);
+    const perNight = budgetLevel === "Budget" ? 45 : budgetLevel === "Luxury" ? 260 : 120;
+    const foodPerDay = budgetLevel === "Budget" ? 25 : budgetLevel === "Luxury" ? 110 : 55;
+    const attractionsPerDay = budgetLevel === "Budget" ? 15 : budgetLevel === "Luxury" ? 65 : 30;
+    const transportPerDay = budgetLevel === "Budget" ? 10 : budgetLevel === "Luxury" ? 45 : 20;
+    const accommodationTotal = perNight * nights;
+    const foodTotal = foodPerDay * nights;
+    const attractionsTotal = attractionsPerDay * nights;
+    const transportTotal = transportPerDay * nights;
+    const tierLabel = budgetLevel === "Budget"
+        ? "budget-friendly hotels or hostels"
+        : budgetLevel === "Luxury"
+            ? "luxury boutique hotels & resorts"
+            : "mid-range hotels";
+    return {
+        budgetBreakdown: {
+            totalPerPerson: accommodationTotal + foodTotal + attractionsTotal + transportTotal,
+            items: [
+                {
+                    category: "Accommodation",
+                    description: `${nights} ${nights === 1 ? "night" : "nights"} at ${tierLabel}.`,
+                    amount: accommodationTotal,
+                },
+                {
+                    category: "Food & Drink",
+                    description: "Mix of casual local eateries and nicer dining.",
+                    amount: foodTotal,
+                },
+                {
+                    category: "Attractions",
+                    description: "Entry fees for museums, landmarks, and cultural experiences.",
+                    amount: attractionsTotal,
+                },
+                {
+                    category: "Transportation",
+                    description: `Local transit and rides within ${shortDest}.`,
+                    amount: transportTotal,
+                },
+            ],
+        },
+        accommodations: [
+            {
+                name: `${shortDest} Central Heritage Stay`,
+                pricePerNight: perNight,
+                description: `Well-rated ${budgetLevel.toLowerCase()} stay located close to major landmarks, dining streets, and transit hubs in ${shortDest}.`,
+            },
+            {
+                name: `The ${shortDest} Grand Residency`,
+                pricePerNight: Math.round(perNight * 1.15),
+                description: `Comfortable modern rooms with scenic city views, breakfast options, and easy access to top cultural sights.`,
+            },
+        ],
+    };
+}
+function normalizeBudgetAndStays(rawData, destination, durationDays, budgetLevel) {
+    const fallback = createFallbackBudgetAndStays(destination, durationDays, budgetLevel);
+    const rawItems = Array.isArray(rawData?.budgetBreakdown?.items)
+        ? rawData.budgetBreakdown.items
+        : [];
+    const validItems = rawItems
+        .filter((item) => item && typeof item.category === "string")
+        .map((item) => ({
+        category: String(item.category).trim(),
+        description: String(item.description || "").trim() || `Estimated ${item.category} cost`,
+        amount: Math.max(0, Math.round(Number(item.amount) || 0)),
+    }))
+        .filter((item) => item.category.length > 0 && item.amount > 0);
+    const items = validItems.length >= 2 ? validItems : fallback.budgetBreakdown.items;
+    const computedTotal = items.reduce((sum, item) => sum + item.amount, 0);
+    const rawStays = Array.isArray(rawData?.accommodations) ? rawData.accommodations : [];
+    const validStays = rawStays
+        .filter((stay) => stay && typeof stay.name === "string" && stay.name.trim().length > 0)
+        .slice(0, 3)
+        .map((stay) => ({
+        name: String(stay.name).trim(),
+        pricePerNight: Math.max(20, Math.round(Number(stay.pricePerNight) || 120)),
+        description: String(stay.description || "").trim() ||
+            `Recommended ${budgetLevel.toLowerCase()} accommodation in ${destination}.`,
+    }));
+    return {
+        budgetBreakdown: {
+            totalPerPerson: computedTotal > 0 ? computedTotal : fallback.budgetBreakdown.totalPerPerson,
+            items,
+        },
+        accommodations: validStays.length > 0 ? validStays : fallback.accommodations,
+    };
+}
 // Helper for generating fallback itinerary data if Gemini key has an issue or quota delay
 function createFallbackItinerary(destination, durationDays, budgetLevel, centerCoords) {
     const days = [];
@@ -151,9 +275,73 @@ function createFallbackItinerary(destination, durationDays, budgetLevel, centerC
             ],
         });
     }
+    const { budgetBreakdown, accommodations } = createFallbackBudgetAndStays(destination, durationDays, budgetLevel);
     return {
-        totalEstimatedCost: baseBudget * durationDays,
+        totalEstimatedCost: budgetBreakdown.totalPerPerson,
+        budgetBreakdown,
+        accommodations,
         days,
+    };
+}
+async function ensureTripBudgetAndStays(trip) {
+    if (trip.status !== "completed" ||
+        (trip.budgetBreakdown && trip.accommodations && trip.accommodations.length > 0)) {
+        return trip;
+    }
+    let parsedRaw = null;
+    const model = (0, gemini_js_1.getGeminiModel)();
+    if (model) {
+        const prompt = `
+You are an expert travel planner. Provide a realistic per-person budget breakdown and hotel recommendations for:
+- Destination: ${trip.destination}
+- Duration: ${trip.durationDays} days
+- Budget Tier: ${trip.budgetLevel}
+
+Respond STRICTLY with a valid JSON object:
+{
+  "budgetBreakdown": {
+    "totalPerPerson": number (sum of items in USD),
+    "items": [
+      { "category": "Accommodation", "description": string (e.g. "${trip.durationDays} nights at mid-range hotels."), "amount": number },
+      { "category": "Food & Drink", "description": string, "amount": number },
+      { "category": "Attractions", "description": string, "amount": number },
+      { "category": "Transportation", "description": string, "amount": number }
+    ]
+  },
+  "accommodations": [
+    {
+      "name": string (real hotel name in ${trip.destination}),
+      "pricePerNight": number (USD per night matching ${trip.budgetLevel}),
+      "description": string (2 sentence highlight of amenities and neighborhood)
+    }
+  ]
+}
+Provide 2-3 real accommodation recommendations in ${trip.destination}.
+`;
+        try {
+            const response = await model.generateContent(prompt);
+            parsedRaw = JSON.parse(response.response.text());
+        }
+        catch (err) {
+            console.warn("Gemini backfill for budget/stays failed, using fallback:", err);
+        }
+    }
+    const normalized = normalizeBudgetAndStays(parsedRaw, trip.destination, trip.durationDays, trip.budgetLevel);
+    const nextTotalCost = normalized.budgetBreakdown.totalPerPerson;
+    await index_js_1.db
+        .update(schema_js_1.trips)
+        .set({
+        budgetBreakdown: normalized.budgetBreakdown,
+        accommodations: normalized.accommodations,
+        totalEstimatedCost: nextTotalCost,
+        updatedAt: new Date(),
+    })
+        .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, trip.id));
+    return {
+        ...trip,
+        budgetBreakdown: normalized.budgetBreakdown,
+        accommodations: normalized.accommodations,
+        totalEstimatedCost: nextTotalCost,
     };
 }
 async function processTripGenerationDirect(data) {
@@ -169,21 +357,28 @@ async function processTripGenerationDirect(data) {
 }
 async function runTripGeneration(data) {
     const { tripId, destination, durationDays, travelersCount, budgetLevel, travelPace, interests = [] } = data;
-    try {
-        const existing = await index_js_1.db.query.trips.findFirst({
-            where: (0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId),
-        });
-        if (!existing || existing.status === "completed") {
-            return; // Already processed or deleted
-        }
-        const [centerCoords, coverImageUrl] = await Promise.all([
-            geocodeDestination(destination),
-            (0, imagekit_js_1.getDestinationCover)(destination),
-        ]);
-        let itineraryData = null;
-        const model = (0, gemini_js_1.getGeminiModel)();
-        if (model) {
-            const prompt = `
+    return Sentry.startSpan({
+        op: "trip.generate.pipeline",
+        name: "Process Trip Generation",
+        attributes: {
+            "trip.id": tripId,
+            "trip.destination": destination,
+            "trip.duration_days": durationDays,
+            "trip.budget_level": budgetLevel,
+        },
+    }, async () => {
+        try {
+            const existing = await index_js_1.db.query.trips.findFirst({
+                where: (0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId),
+            });
+            if (!existing || existing.status === "completed") {
+                return; // Already processed or deleted
+            }
+            const [centerCoords, coverImageUrl] = await Sentry.startSpan({ op: "trip.enrich", name: "Geocode & Cover Lookup" }, () => Promise.all([geocodeDestination(destination), (0, imagekit_js_1.getDestinationCover)(destination)]));
+            let itineraryData = null;
+            const model = (0, gemini_js_1.getGeminiModel)();
+            if (model) {
+                const prompt = `
 You are an expert world-class travel planner. Create a detailed, day-by-day travel itinerary for:
 - Destination: ${destination}
 - Duration: ${durationDays} days
@@ -194,7 +389,23 @@ You are an expert world-class travel planner. Create a detailed, day-by-day trav
 
 Respond STRICTLY with a valid JSON object matching this exact schema:
 {
-  "totalEstimatedCost": number (in USD for all travelers),
+  "totalEstimatedCost": number (in USD per person, equal to budgetBreakdown.totalPerPerson),
+  "budgetBreakdown": {
+    "totalPerPerson": number (sum of all budget items in USD),
+    "items": [
+      { "category": "Accommodation", "description": string (e.g. "${durationDays} nights at mid-range hotels."), "amount": number },
+      { "category": "Food & Drink", "description": string (e.g. "Mix of casual and nicer dining."), "amount": number },
+      { "category": "Attractions", "description": string (e.g. "Entry fees for museums, parks, and cultural experiences."), "amount": number },
+      { "category": "Transportation", "description": string (e.g. "Public transit and local rides within ${destination}."), "amount": number }
+    ]
+  },
+  "accommodations": [
+    {
+      "name": string (real hotel or stay name in ${destination}),
+      "pricePerNight": number (estimated USD per night matching ${budgetLevel} tier),
+      "description": string (concise 1-2 sentence description of amenities and neighborhood)
+    }
+  ],
   "days": [
     {
       "dayNumber": number (1 to ${durationDays}),
@@ -213,97 +424,130 @@ Respond STRICTLY with a valid JSON object matching this exact schema:
     }
   ]
 }
-Include ALL ${durationDays} days (the "days" array MUST have exactly ${durationDays} items with dayNumber 1 through ${durationDays}) and exactly 3 activities per day (one morning, one afternoon, one evening).
+Include ALL ${durationDays} days (the "days" array MUST have exactly ${durationDays} items with dayNumber 1 through ${durationDays}), exactly 3 activities per day (one morning, one afternoon, one evening), 4 budgetBreakdown items, and 2-3 real accommodation recommendations in ${destination}.
 `;
-            try {
-                const response = await model.generateContent(prompt);
-                const text = response.response.text();
-                itineraryData = JSON.parse(text);
-            }
-            catch (err) {
-                console.error("Gemini generation error, falling back:", err);
-            }
-        }
-        if (!itineraryData || !itineraryData.days || itineraryData.days.length === 0) {
-            itineraryData = createFallbackItinerary(destination, durationDays, budgetLevel, centerCoords);
-        }
-        // Guarantee exact durationDays count even if AI returned fewer days
-        if (itineraryData.days.length < durationDays) {
-            const fallback = createFallbackItinerary(destination, durationDays, budgetLevel, centerCoords);
-            const existingDayNums = new Set(itineraryData.days.map((d) => d.dayNumber));
-            for (const fbDay of fallback.days) {
-                if (!existingDayNums.has(fbDay.dayNumber)) {
-                    itineraryData.days.push(fbDay);
+                try {
+                    const plannerSystem = "You are an expert world-class travel planner returning structured day-by-day JSON itineraries.";
+                    const spanInput = {
+                        agentName: "Trip Planner",
+                        systemInstruction: plannerSystem,
+                        userPrompt: `Destination: ${destination}, Duration: ${durationDays} days, Travelers: ${travelersCount}, Budget: ${budgetLevel}, Pace: ${travelPace}, Interests: ${interests.join(", ") || "General sightseeing"}`,
+                    };
+                    itineraryData = await Sentry.startSpan({
+                        op: "gen_ai.invoke_agent",
+                        name: "invoke_agent Trip Planner",
+                        attributes: (0, gemini_js_1.buildGenAIStartAttributes)(spanInput, true),
+                    }, async (agentSpan) => Sentry.startSpan({
+                        op: "gen_ai.chat",
+                        name: `chat ${gemini_js_1.GEMINI_MODEL_NAME}`,
+                        attributes: (0, gemini_js_1.buildGenAIStartAttributes)(spanInput, false),
+                    }, async (llmSpan) => {
+                        const response = await model.generateContent(prompt);
+                        const text = response.response.text();
+                        const usage = response.response.usageMetadata;
+                        const modelVersion = response.response.modelVersion;
+                        (0, gemini_js_1.setGenAIResponseAttributes)(llmSpan, text, usage, modelVersion);
+                        (0, gemini_js_1.setGenAIResponseAttributes)(agentSpan, text, usage, modelVersion);
+                        const parsed = JSON.parse(text);
+                        llmSpan.setAttribute("ai.days_returned", parsed?.days?.length ?? 0);
+                        return parsed;
+                    }));
+                }
+                catch (err) {
+                    console.error("Gemini generation error, falling back:", err);
+                    Sentry.captureException(err);
                 }
             }
-            itineraryData.days.sort((a, b) => a.dayNumber - b.dayNumber);
-        }
-        // Atomically claim the trip row in Neon HTTP (no multi-statement transaction support in neon-http)
-        const claimed = await index_js_1.db
-            .update(schema_js_1.trips)
-            .set({ status: "saving", updatedAt: new Date() })
-            .where((0, drizzle_orm_1.and)((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId), (0, drizzle_orm_1.eq)(schema_js_1.trips.status, "generating")))
-            .returning({ id: schema_js_1.trips.id });
-        if (!claimed.length) {
-            return; // Another worker already claimed or completed this trip
-        }
-        await index_js_1.db.delete(schema_js_1.itineraryDays).where((0, drizzle_orm_1.eq)(schema_js_1.itineraryDays.tripId, tripId));
-        for (let dIdx = 0; dIdx < (itineraryData.days || []).length; dIdx++) {
-            const day = itineraryData.days[dIdx];
-            const dayNumber = day.dayNumber || dIdx + 1;
-            const [insertedDay] = await index_js_1.db
-                .insert(schema_js_1.itineraryDays)
-                .values({
-                tripId,
-                dayNumber,
-                themeTitle: day.themeTitle || `Day ${dIdx + 1} in ${destination}`,
-            })
-                .returning();
-            const activityRows = (day.activities || []).map((act, idx) => {
-                const coords = sanitizeActivityCoords(act.latitude, act.longitude, centerCoords, dayNumber, idx);
-                return {
-                    itineraryDayId: insertedDay.id,
-                    timeSlot: act.timeSlot || "morning",
-                    title: act.title,
-                    description: act.description,
-                    cost: act.cost || 0,
-                    locationName: act.locationName,
-                    latitude: coords.latitude,
-                    longitude: coords.longitude,
-                    orderIndex: idx,
-                };
+            if (!itineraryData || !itineraryData.days || itineraryData.days.length === 0) {
+                itineraryData = createFallbackItinerary(destination, durationDays, budgetLevel, centerCoords);
+            }
+            // Guarantee exact durationDays count even if AI returned fewer days
+            if (itineraryData.days.length < durationDays) {
+                const fallback = createFallbackItinerary(destination, durationDays, budgetLevel, centerCoords);
+                const existingDayNums = new Set(itineraryData.days.map((d) => d.dayNumber));
+                for (const fbDay of fallback.days) {
+                    if (!existingDayNums.has(fbDay.dayNumber)) {
+                        itineraryData.days.push(fbDay);
+                    }
+                }
+                itineraryData.days.sort((a, b) => a.dayNumber - b.dayNumber);
+            }
+            await Sentry.startSpan({ op: "db.persist", name: "Save Itinerary to Neon DB" }, async () => {
+                // Atomically claim the trip row in Neon HTTP (no multi-statement transaction support in neon-http)
+                const claimed = await index_js_1.db
+                    .update(schema_js_1.trips)
+                    .set({ status: "saving", updatedAt: new Date() })
+                    .where((0, drizzle_orm_1.and)((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId), (0, drizzle_orm_1.eq)(schema_js_1.trips.status, "generating")))
+                    .returning({ id: schema_js_1.trips.id });
+                if (!claimed.length) {
+                    return; // Another worker already claimed or completed this trip
+                }
+                await index_js_1.db.delete(schema_js_1.itineraryDays).where((0, drizzle_orm_1.eq)(schema_js_1.itineraryDays.tripId, tripId));
+                for (let dIdx = 0; dIdx < (itineraryData.days || []).length; dIdx++) {
+                    const day = itineraryData.days[dIdx];
+                    const dayNumber = day.dayNumber || dIdx + 1;
+                    const [insertedDay] = await index_js_1.db
+                        .insert(schema_js_1.itineraryDays)
+                        .values({
+                        tripId,
+                        dayNumber,
+                        themeTitle: day.themeTitle || `Day ${dIdx + 1} in ${destination}`,
+                    })
+                        .returning();
+                    const activityRows = (day.activities || []).map((act, idx) => {
+                        const coords = sanitizeActivityCoords(act.latitude, act.longitude, centerCoords, dayNumber, idx);
+                        return {
+                            itineraryDayId: insertedDay.id,
+                            timeSlot: act.timeSlot || "morning",
+                            title: act.title,
+                            description: act.description,
+                            cost: act.cost || 0,
+                            locationName: act.locationName,
+                            latitude: coords.latitude,
+                            longitude: coords.longitude,
+                            orderIndex: idx,
+                        };
+                    });
+                    if (activityRows.length > 0) {
+                        await index_js_1.db.insert(schema_js_1.activities).values(activityRows);
+                    }
+                }
+                const normalizedExtras = normalizeBudgetAndStays(itineraryData, destination, durationDays, budgetLevel);
+                const finalTotalCost = normalizedExtras.budgetBreakdown.totalPerPerson ||
+                    itineraryData.totalEstimatedCost ||
+                    0;
+                await index_js_1.db
+                    .update(schema_js_1.trips)
+                    .set({
+                    totalEstimatedCost: finalTotalCost,
+                    budgetBreakdown: normalizedExtras.budgetBreakdown,
+                    accommodations: normalizedExtras.accommodations,
+                    coverImageUrl,
+                    status: "completed",
+                    updatedAt: new Date(),
+                })
+                    .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId));
             });
-            if (activityRows.length > 0) {
-                await index_js_1.db.insert(schema_js_1.activities).values(activityRows);
+            console.log(`✅ Trip ${tripId} generated and saved to Neon DB successfully.`);
+        }
+        catch (error) {
+            console.error(`Failed to process trip ${tripId}:`, error);
+            Sentry.captureException(error);
+            try {
+                await index_js_1.db
+                    .update(schema_js_1.trips)
+                    .set({
+                    status: "failed",
+                    errorMessage: error?.message || "Generation failed",
+                    updatedAt: new Date(),
+                })
+                    .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId));
+            }
+            catch (statusErr) {
+                console.error(`Failed to mark trip ${tripId} as failed:`, statusErr);
             }
         }
-        await index_js_1.db
-            .update(schema_js_1.trips)
-            .set({
-            totalEstimatedCost: itineraryData.totalEstimatedCost || 0,
-            coverImageUrl,
-            status: "completed",
-            updatedAt: new Date(),
-        })
-            .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId));
-        console.log(`✅ Trip ${tripId} generated and saved to Neon DB successfully.`);
-    }
-    catch (error) {
-        console.error(`Failed to process trip ${tripId}:`, error);
-        try {
-            await index_js_1.db
-                .update(schema_js_1.trips)
-                .set({
-                status: "failed",
-                errorMessage: error?.message || "Generation failed",
-                updatedAt: new Date(),
-            })
-                .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, tripId));
-        }
-        catch (statusErr) {
-            console.error(`Failed to mark trip ${tripId} as failed:`, statusErr);
-        }
-    }
+    });
 }
 exports.tripGenerateFunction = client_js_1.inngest.createFunction({ id: "generate-trip-plan", name: "Generate Trip Plan" }, { event: "trip.generate" }, async ({ event, step }) => {
     await step.run("generate-and-persist-trip", async () => {

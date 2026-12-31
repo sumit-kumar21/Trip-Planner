@@ -14,6 +14,7 @@ import { Button } from "../components/common/Button";
 import { Chip } from "../components/common/Chip";
 import { useAuth } from "../services/authContext";
 import { API_BASE_URL } from "../services/api";
+import { logger, SentryTracker, startSpan } from "../services/sentry";
 import {
   X,
   Search,
@@ -222,44 +223,85 @@ export const PlanTripModal: React.FC<{ navigation: any; route: any }> = ({
     }
 
     const finalDuration = durationDays > 0 ? durationDays : 1;
+    const startTime = Date.now();
 
     setIsSubmitting(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/api/trips/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          clerkId: user?.clerkId,
-          destination: destination.trim(),
-          startDate: startDate ? startDate.toISOString().split("T")[0] : undefined,
-          endDate: endDate ? endDate.toISOString().split("T")[0] : startDate.toISOString().split("T")[0],
-          durationDays: finalDuration,
-          travelersCount,
-          budgetLevel,
-          travelPace,
-          interests: selectedInterests,
-        }),
+      await startSpan(
+        {
+          op: "trip.generate",
+          name: "POST /api/trips/generate",
+        },
+        async (span) => {
+          span.setAttribute("trip.destination", destination.trim());
+          span.setAttribute("trip.duration_days", finalDuration);
+          span.setAttribute("trip.budget_level", budgetLevel);
+          span.setAttribute("trip.travel_pace", travelPace);
+
+          const response = await fetch(`${API_BASE_URL}/api/trips/generate`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clerkId: user?.clerkId,
+              destination: destination.trim(),
+              startDate: startDate ? startDate.toISOString().split("T")[0] : undefined,
+              endDate: endDate ? endDate.toISOString().split("T")[0] : startDate.toISOString().split("T")[0],
+              durationDays: finalDuration,
+              travelersCount,
+              budgetLevel,
+              travelPace,
+              interests: selectedInterests,
+            }),
+          });
+
+          span.setAttribute("http.response.status_code", response.status);
+          const data = await response.json();
+
+          if (data.success && data.tripId) {
+            span.setAttribute("trip.id", data.tripId);
+            logger.info("Trip generation requested", {
+              trip_id: data.tripId,
+              destination: destination.trim(),
+              duration_days: finalDuration,
+              travelers_count: travelersCount,
+              budget_level: budgetLevel,
+              travel_pace: travelPace,
+              interest_count: selectedInterests.length,
+              duration_ms: Date.now() - startTime,
+            });
+            navigation.replace("GeneratingTrip", {
+              tripId: data.tripId,
+              destination: destination.trim(),
+              durationDays: finalDuration,
+            });
+          } else {
+            logger.warn("Trip generation returned fallback response", {
+              destination: destination.trim(),
+              duration_days: finalDuration,
+              status_code: response.status,
+              duration_ms: Date.now() - startTime,
+            });
+            navigation.replace("TripDetails", {
+              id: data.tripId || "demo-bali",
+              title: `${finalDuration} Days in ${destination}`,
+            });
+          }
+        }
+      );
+    } catch (err: any) {
+      logger.error("Trip generation request failed", {
+        destination: destination.trim(),
+        duration_days: finalDuration,
+        error_message: err?.message || "Network error",
+        duration_ms: Date.now() - startTime,
       });
-
-      const data = await response.json();
-
-      if (data.success && data.tripId) {
-        navigation.replace("GeneratingTrip", {
-          tripId: data.tripId,
-          destination: destination.trim(),
-          durationDays,
-        });
-      } else {
-        navigation.replace("TripDetails", {
-          id: data.tripId || "demo-bali",
-          title: `${durationDays} Days in ${destination}`,
-        });
-      }
-    } catch (err) {
-      console.warn("Backend error, redirecting with preview:", err);
+      SentryTracker.captureException(err, {
+        flow: "PlanTripModal.handleGenerate",
+        destination: destination.trim(),
+      });
       navigation.replace("TripDetails", {
         id: "demo-bali",
-        title: `${durationDays} Days in ${destination}`,
+        title: `${finalDuration} Days in ${destination}`,
       });
     } finally {
       setIsSubmitting(false);

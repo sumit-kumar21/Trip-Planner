@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.activitiesRelations = exports.itineraryDaysRelations = exports.tripsRelations = exports.usersRelations = exports.activities = exports.itineraryDays = exports.trips = exports.users = void 0;
+exports.activitiesRelations = exports.itineraryDaysRelations = exports.tripsRelations = exports.assistantMessagesRelations = exports.usersRelations = exports.assistantMessages = exports.activities = exports.itineraryDays = exports.trips = exports.users = void 0;
 const pg_core_1 = require("drizzle-orm/pg-core");
 const drizzle_orm_1 = require("drizzle-orm");
 exports.users = (0, pg_core_1.pgTable)("users", {
@@ -26,6 +26,8 @@ exports.trips = (0, pg_core_1.pgTable)("trips", {
     interests: (0, pg_core_1.text)("interests").array(),
     totalEstimatedCost: (0, pg_core_1.integer)("total_estimated_cost").default(0),
     currency: (0, pg_core_1.varchar)("currency", { length: 10 }).default("USD"),
+    budgetBreakdown: (0, pg_core_1.jsonb)("budget_breakdown").$type(),
+    accommodations: (0, pg_core_1.jsonb)("accommodations").$type(),
     coverImageUrl: (0, pg_core_1.text)("cover_image_url"),
     status: (0, pg_core_1.varchar)("status", { length: 50 }).notNull().default("generating"),
     errorMessage: (0, pg_core_1.text)("error_message"),
@@ -54,9 +56,24 @@ exports.activities = (0, pg_core_1.pgTable)("activities", {
     orderIndex: (0, pg_core_1.integer)("order_index").notNull().default(0),
     createdAt: (0, pg_core_1.timestamp)("created_at").defaultNow().notNull(),
 });
+exports.assistantMessages = (0, pg_core_1.pgTable)("assistant_messages", {
+    id: (0, pg_core_1.uuid)("id").defaultRandom().primaryKey(),
+    userId: (0, pg_core_1.uuid)("user_id").references(() => exports.users.id, { onDelete: "cascade" }),
+    clerkId: (0, pg_core_1.varchar)("clerk_id", { length: 255 }).notNull(),
+    sender: (0, pg_core_1.varchar)("sender", { length: 20 }).notNull(), // user | ai
+    text: (0, pg_core_1.text)("text").notNull(),
+    createdAt: (0, pg_core_1.timestamp)("created_at").defaultNow().notNull(),
+});
 // Relations
 exports.usersRelations = (0, drizzle_orm_1.relations)(exports.users, ({ many }) => ({
     trips: many(exports.trips),
+    assistantMessages: many(exports.assistantMessages),
+}));
+exports.assistantMessagesRelations = (0, drizzle_orm_1.relations)(exports.assistantMessages, ({ one }) => ({
+    user: one(exports.users, {
+        fields: [exports.assistantMessages.userId],
+        references: [exports.users.id],
+    }),
 }));
 exports.tripsRelations = (0, drizzle_orm_1.relations)(exports.trips, ({ one, many }) => ({
     user: one(exports.users, {
