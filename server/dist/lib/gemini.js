@@ -33,9 +33,11 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.genAI = void 0;
+exports.genAI = exports.GEMINI_MODEL_NAME = void 0;
 exports.getGeminiModel = getGeminiModel;
 exports.getGeminiTextModel = getGeminiTextModel;
+exports.setGenAIResponseAttributes = setGenAIResponseAttributes;
+exports.buildGenAIStartAttributes = buildGenAIStartAttributes;
 const generative_ai_1 = require("@google/generative-ai");
 const dotenv = __importStar(require("dotenv"));
 dotenv.config();
@@ -43,13 +45,14 @@ const apiKey = process.env.GEMINI_API_KEY || "";
 if (!apiKey) {
     console.warn("WARNING: GEMINI_API_KEY is not set. Mock fallback will be used.");
 }
+exports.GEMINI_MODEL_NAME = "gemini-3.5-flash-lite";
 exports.genAI = apiKey ? new generative_ai_1.GoogleGenerativeAI(apiKey) : null;
 // Helper to get Gemini Flash model for JSON
 function getGeminiModel() {
     if (!exports.genAI)
         return null;
     return exports.genAI.getGenerativeModel({
-        model: "gemini-3.5-flash-lite",
+        model: exports.GEMINI_MODEL_NAME,
         generationConfig: {
             responseMimeType: "application/json",
             temperature: 0.7,
@@ -61,9 +64,56 @@ function getGeminiTextModel() {
     if (!exports.genAI)
         return null;
     return exports.genAI.getGenerativeModel({
-        model: "gemini-3.5-flash-lite",
+        model: exports.GEMINI_MODEL_NAME,
         generationConfig: {
             temperature: 0.7,
         },
     });
+}
+function setGenAIResponseAttributes(span, outputText, usageMetadata, responseModel) {
+    const modelName = responseModel || exports.GEMINI_MODEL_NAME;
+    const attrs = {
+        "gen_ai.response.model": modelName,
+        "gen_ai.response.text": outputText,
+        "gen_ai.output.messages": JSON.stringify([
+            {
+                role: "assistant",
+                parts: [{ type: "text", content: outputText }],
+            },
+        ]),
+    };
+    if (usageMetadata) {
+        if (typeof usageMetadata.promptTokenCount === "number") {
+            attrs["gen_ai.usage.input_tokens"] = usageMetadata.promptTokenCount;
+        }
+        if (typeof usageMetadata.candidatesTokenCount === "number") {
+            attrs["gen_ai.usage.output_tokens"] = usageMetadata.candidatesTokenCount;
+        }
+        if (typeof usageMetadata.totalTokenCount === "number") {
+            attrs["gen_ai.usage.total_tokens"] = usageMetadata.totalTokenCount;
+        }
+    }
+    span.setAttributes(attrs);
+}
+function buildGenAIStartAttributes(input, isAgentSpan) {
+    const base = {
+        "gen_ai.system": "gcp.gemini",
+        "gen_ai.request.model": exports.GEMINI_MODEL_NAME,
+        "gen_ai.operation.name": isAgentSpan ? "invoke_agent" : "chat",
+        "gen_ai.system_instructions": JSON.stringify([
+            { type: "text", content: input.systemInstruction },
+        ]),
+        "gen_ai.input.messages": JSON.stringify([
+            { role: "user", content: input.userPrompt },
+        ]),
+        "sentry.sdk_meta.gen_ai.input.messages.original_length": 1,
+    };
+    if (isAgentSpan) {
+        base["gen_ai.agent.name"] = input.agentName;
+    }
+    else if (input.isStreaming) {
+        base["gen_ai.request.stream"] = true;
+        base["gen_ai.response.streaming"] = true;
+    }
+    return base;
 }

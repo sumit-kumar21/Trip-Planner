@@ -110,7 +110,9 @@ export const TripsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
                     {item.durationDays} Days in {item.destination}
                   </Text>
                   <View style={styles.cardFooter}>
-                    <Text style={styles.cardCost}>Est. ${item.totalEstimatedCost} / person</Text>
+                    <Text style={styles.cardCost}>
+                      Est. ${item.budgetBreakdown?.totalPerPerson || item.totalEstimatedCost} / person
+                    </Text>
                     <Text style={styles.cardView}>View &gt;</Text>
                   </View>
                 </View>

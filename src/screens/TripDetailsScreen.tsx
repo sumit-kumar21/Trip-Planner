@@ -48,6 +48,7 @@ import {
   FullTripDetails,
   ItineraryDayItem,
 } from "../services/api";
+import { logger } from "../services/sentry";
 
 const { width } = Dimensions.get("window");
 const HERO_HEIGHT = 310;
@@ -190,6 +191,23 @@ export const TripDetailsScreen: React.FC<{ navigation: any; route: any }> = ({
       if (pollTimer) clearTimeout(pollTimer);
     };
   }, [id]);
+
+  useEffect(() => {
+    if (!loading && trip?.status === "completed") {
+      const hasCoordinates = (trip.days || []).some((day) =>
+        (day.activities || []).some(
+          (act) => act.latitude !== null && act.latitude !== undefined && act.longitude !== null && act.longitude !== undefined
+        )
+      );
+      if (!hasCoordinates) {
+        logger.warn("Completed trip rendered with no map coordinates", {
+          trip_id: trip.id,
+          destination: trip.destination,
+          day_count: trip.days?.length ?? 0,
+        });
+      }
+    }
+  }, [loading, trip]);
 
   const toggleDayAccordion = (dayNumber: number) => {
     setExpandedDays((prev) => ({
@@ -384,6 +402,49 @@ export const TripDetailsScreen: React.FC<{ navigation: any; route: any }> = ({
   const displayTitle =
     title || `${trip?.durationDays || 3} Days in ${shortDestination}`;
 
+  const budgetData = trip?.budgetBreakdown?.items?.length
+    ? trip.budgetBreakdown
+    : trip?.status === "completed"
+      ? {
+          totalPerPerson: trip.totalEstimatedCost || 152,
+          items: [
+            {
+              category: "Accommodation",
+              description: `${trip.durationDays || 3} nights at mid-range hotels.`,
+              amount: Math.round((trip.totalEstimatedCost || 152) * 0.52),
+            },
+            {
+              category: "Food & Drink",
+              description: "Mix of casual and nicer dining.",
+              amount: Math.round((trip.totalEstimatedCost || 152) * 0.26),
+            },
+            {
+              category: "Attractions",
+              description: "Entry fees for museums, parks, and cultural experiences.",
+              amount: Math.round((trip.totalEstimatedCost || 152) * 0.13),
+            },
+            {
+              category: "Transportation",
+              description: `Local transit and rides within ${shortDestination}.`,
+              amount: Math.round((trip.totalEstimatedCost || 152) * 0.09),
+            },
+          ],
+        }
+      : null;
+
+  const stayList =
+    trip?.accommodations && trip.accommodations.length > 0
+      ? trip.accommodations
+      : trip?.status === "completed"
+        ? [
+            {
+              name: `${shortDestination} Central Heritage Stay`,
+              pricePerNight: trip.budgetLevel === "Luxury" ? 240 : trip.budgetLevel === "Budget" ? 45 : 120,
+              description: `Well-rated ${trip.budgetLevel?.toLowerCase() || "comfort"} stay close to major landmarks and dining districts in ${shortDestination}.`,
+            },
+          ]
+        : [];
+
   return (
     <View style={styles.safeArea}>
       <ScrollView
@@ -503,7 +564,9 @@ export const TripDetailsScreen: React.FC<{ navigation: any; route: any }> = ({
             <View style={styles.statIconCircle}>
               <Wallet size={22} color={theme.colors.primary} />
             </View>
-            <Text style={styles.statValue}>${trip?.totalEstimatedCost || 152}</Text>
+            <Text style={styles.statValue}>
+              ${budgetData?.totalPerPerson || trip?.totalEstimatedCost || 152}
+            </Text>
             <Text style={styles.statSubValue}>/ person</Text>
             <Text style={styles.statLabel}>Budget</Text>
           </View>
@@ -702,6 +765,50 @@ export const TripDetailsScreen: React.FC<{ navigation: any; route: any }> = ({
             );
           })}
         </View>
+
+        {/* Budget Section */}
+        {budgetData && (
+          <View style={styles.detailsExtraSection}>
+            <Text style={styles.sectionHeader}>Budget</Text>
+            <View style={styles.budgetCard}>
+              <View style={styles.budgetTotalRow}>
+                <Text style={styles.budgetTotalLabel}>Total per person</Text>
+                <Text style={styles.budgetTotalValue}>${budgetData.totalPerPerson}</Text>
+              </View>
+              {budgetData.items.map((item, idx) => (
+                <View
+                  key={`${item.category}-${idx}`}
+                  style={[
+                    styles.budgetItemRow,
+                    idx === budgetData.items.length - 1 && styles.budgetItemRowLast,
+                  ]}
+                >
+                  <View style={styles.budgetItemLeft}>
+                    <Text style={styles.budgetItemCategory}>{item.category}</Text>
+                    <Text style={styles.budgetItemDesc}>{item.description}</Text>
+                  </View>
+                  <Text style={styles.budgetItemAmount}>${item.amount}</Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        )}
+
+        {/* Where to stay Section */}
+        {stayList.length > 0 && (
+          <View style={styles.detailsExtraSection}>
+            <Text style={styles.sectionHeader}>Where to stay</Text>
+            {stayList.map((stay, idx) => (
+              <View key={`${stay.name}-${idx}`} style={styles.stayCard}>
+                <View style={styles.stayCardHeader}>
+                  <Text style={styles.stayName}>{stay.name}</Text>
+                  <Text style={styles.stayPrice}>${stay.pricePerNight} per night</Text>
+                </View>
+                <Text style={styles.stayDesc}>{stay.description}</Text>
+              </View>
+            ))}
+          </View>
+        )}
       </ScrollView>
 
       {/* Floating Action Button: Refine with AI */}
@@ -1317,6 +1424,103 @@ const styles = StyleSheet.create({
   itinerarySection: {
     marginTop: theme.spacing.xl,
     paddingHorizontal: theme.spacing.lg,
+  },
+  detailsExtraSection: {
+    marginTop: theme.spacing.lg,
+    paddingHorizontal: theme.spacing.lg,
+  },
+  budgetCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    marginTop: 8,
+    ...theme.shadows.sm,
+  },
+  budgetTotalRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F1F5F9",
+  },
+  budgetTotalLabel: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: "#111827",
+  },
+  budgetTotalValue: {
+    fontSize: 20,
+    fontWeight: "800",
+    color: theme.colors.primary,
+  },
+  budgetItemRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    paddingVertical: 13,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F1F5F9",
+  },
+  budgetItemRowLast: {
+    borderBottomWidth: 0,
+    paddingBottom: 4,
+  },
+  budgetItemLeft: {
+    flex: 1,
+    paddingRight: 14,
+  },
+  budgetItemCategory: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#111827",
+  },
+  budgetItemDesc: {
+    fontSize: 13.5,
+    color: "#6B7280",
+    marginTop: 3,
+    lineHeight: 19,
+  },
+  budgetItemAmount: {
+    fontSize: 15.5,
+    fontWeight: "700",
+    color: "#111827",
+  },
+  stayCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    padding: 18,
+    marginTop: 8,
+    marginBottom: 6,
+    ...theme.shadows.sm,
+  },
+  stayCardHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  stayName: {
+    flex: 1,
+    fontSize: 16,
+    fontWeight: "700",
+    color: "#111827",
+  },
+  stayPrice: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: theme.colors.primary,
+  },
+  stayDesc: {
+    fontSize: 13.5,
+    color: "#6B7280",
+    marginTop: 8,
+    lineHeight: 20,
   },
   itinerarySubtitle: {
     fontSize: 14,

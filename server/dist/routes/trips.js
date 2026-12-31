@@ -136,7 +136,8 @@ exports.tripsRouter.get("/:id", async (req, res) => {
         if (!trip) {
             return res.status(404).json({ error: "Trip not found" });
         }
-        const updatedTrip = await ensureTripCoverImage(trip);
+        const tripWithCover = await ensureTripCoverImage(trip);
+        const updatedTrip = await (0, functions_js_1.ensureTripBudgetAndStays)(tripWithCover);
         return res.json({ trip: updatedTrip });
     }
     catch (error) {
@@ -159,7 +160,20 @@ exports.tripsRouter.get("/", async (req, res) => {
                 limit: 20,
             });
         const userTrips = await query;
-        const updatedTrips = await Promise.all(userTrips.map((t) => ensureTripCoverImage(t)));
+        const updatedTrips = await Promise.all(userTrips.map(async (t) => {
+            const withCover = await ensureTripCoverImage(t);
+            const withBudget = await (0, functions_js_1.ensureTripBudgetAndStays)(withCover);
+            if (withBudget.budgetBreakdown?.totalPerPerson &&
+                withBudget.totalEstimatedCost !== withBudget.budgetBreakdown.totalPerPerson) {
+                const syncedTotal = withBudget.budgetBreakdown.totalPerPerson;
+                await index_js_1.db
+                    .update(schema_js_1.trips)
+                    .set({ totalEstimatedCost: syncedTotal })
+                    .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, withBudget.id));
+                return { ...withBudget, totalEstimatedCost: syncedTotal };
+            }
+            return withBudget;
+        }));
         return res.json({ trips: updatedTrips });
     }
     catch (error) {
@@ -187,17 +201,18 @@ exports.tripsRouter.post("/:id/refine", async (req, res) => {
         return res.status(500).json({ error: "Failed to refine trip", details: error.message });
     }
 });
-// 6. Delete a trip by ID (cascades to itinerary_days & activities)
+// 6. Delete a trip by ID (cascades to itinerary_days & activities, and cleans up ImageKit cover)
 exports.tripsRouter.delete("/:id", async (req, res) => {
     try {
         const { id } = req.params;
         const deleted = await index_js_1.db
             .delete(schema_js_1.trips)
             .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, id))
-            .returning({ id: schema_js_1.trips.id });
+            .returning({ id: schema_js_1.trips.id, coverImageUrl: schema_js_1.trips.coverImageUrl });
         if (!deleted.length) {
             return res.status(404).json({ error: "Trip not found" });
         }
+        await (0, imagekit_js_1.deleteImageFromImageKitByUrl)(deleted[0].coverImageUrl);
         return res.json({ success: true, deletedId: deleted[0].id });
     }
     catch (error) {
@@ -212,7 +227,7 @@ exports.tripsRouter.patch("/:id/cover", async (req, res) => {
         const { imageBase64, mimeType, reset } = req.body;
         const existing = await index_js_1.db.query.trips.findFirst({
             where: (0, drizzle_orm_1.eq)(schema_js_1.trips.id, id),
-            columns: { id: true, destination: true },
+            columns: { id: true, destination: true, coverImageUrl: true },
         });
         if (!existing) {
             return res.status(404).json({ error: "Trip not found" });
@@ -226,6 +241,9 @@ exports.tripsRouter.patch("/:id/cover", async (req, res) => {
                 updatedAt: new Date(),
             })
                 .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, id));
+            if (existing.coverImageUrl && existing.coverImageUrl !== defaultUrl) {
+                await (0, imagekit_js_1.deleteImageFromImageKitByUrl)(existing.coverImageUrl);
+            }
             return res.json({ success: true, coverImageUrl: defaultUrl });
         }
         if (!imageBase64) {
@@ -241,6 +259,9 @@ exports.tripsRouter.patch("/:id/cover", async (req, res) => {
             updatedAt: new Date(),
         })
             .where((0, drizzle_orm_1.eq)(schema_js_1.trips.id, id));
+        if (existing.coverImageUrl && existing.coverImageUrl !== optimizedUrl) {
+            await (0, imagekit_js_1.deleteImageFromImageKitByUrl)(existing.coverImageUrl);
+        }
         return res.json({ success: true, coverImageUrl: optimizedUrl });
     }
     catch (error) {

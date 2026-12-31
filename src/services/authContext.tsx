@@ -1,9 +1,9 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from "react";
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from "react";
 import { Linking, Alert } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import InAppBrowser from "react-native-inappbrowser-reborn";
 import { API_BASE_URL } from "./api";
-import { SentryTracker } from "./sentry";
+import { SentryTracker, logger, startSpan } from "./sentry";
 import {
   getClerkOAuthUrl,
   parseDeepLinkUrl,
@@ -53,120 +53,158 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const lastProcessedSessionRef = useRef<string | null>(null);
 
   // Sync profile to Neon Postgres backend
-  const syncWithNeon = async (profile: UserProfile) => {
+  const syncWithNeon = useCallback(async (profile: UserProfile): Promise<boolean> => {
     try {
-      await fetch(`${BACKEND_URL}/api/users/sync`, {
+      const res = await fetch(`${BACKEND_URL}/api/users/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(profile),
       });
-    } catch (err) {
-      console.warn("Neon sync note (backend unreachable or offline):", err);
+      return res.ok;
+    } catch (err: any) {
+      logger.warn("Neon user sync skipped", {
+        user_id: profile.clerkId,
+        error_message: err?.message || "Network error",
+      });
+      return false;
     }
-  };
+  }, []);
 
   // Process incoming Clerk deep link callback
-  const processCallbackUrl = async (url: string) => {
+  const processCallbackUrl = useCallback(async (url: string) => {
     if (!url || !url.startsWith("tripplanner://")) return;
     if (isProcessingRef.current) return;
     isProcessingRef.current = true;
+    const startTime = Date.now();
 
     try {
-      setIsAuthenticating(true);
-      console.log("🔗 Processing Clerk callback URL:", url);
-      const params = parseDeepLinkUrl(url);
+      await startSpan({ op: "auth.oauth", name: "Clerk OAuth Sign-In" }, async (span) => {
+        setIsAuthenticating(true);
+        const params = parseDeepLinkUrl(url);
 
-      if (params.error || params.error_description) {
-        throw new Error(params.error_description || params.error || "Authentication was cancelled");
-      }
+        if (params.error || params.error_description) {
+          throw new Error(params.error_description || params.error || "Authentication was cancelled");
+        }
 
-      const sessionId = getCreatedSessionId(params);
-      if (!sessionId) {
-        console.warn("No created session found in URL params:", params);
-        return;
-      }
+        const sessionId = getCreatedSessionId(params);
+        if (!sessionId) {
+          logger.warn("OAuth callback missing session id", { has_error: false });
+          return;
+        }
 
-      if (lastProcessedSessionRef.current === sessionId) {
-        console.log("Session already processed:", sessionId);
-        return;
-      }
+        if (lastProcessedSessionRef.current === sessionId) {
+          return;
+        }
 
-      let sessionResponse: Response;
-      try {
-        sessionResponse = await fetch(`${BACKEND_URL}/api/auth/clerk-session`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId }),
+        let sessionResponse: Response;
+        try {
+          sessionResponse = await fetch(`${BACKEND_URL}/api/auth/clerk-session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId }),
+          });
+        } catch {
+          throw new Error(
+            `Cannot reach Trip Planner server (${BACKEND_URL}) to verify your sign-in. Please ensure the backend server is running.`
+          );
+        }
+
+        span.setAttribute("http.response.status_code", sessionResponse.status);
+        const sessionData = await sessionResponse.json().catch(() => null);
+        if (!sessionResponse.ok || !sessionData?.user) {
+          throw new Error(sessionData?.error || "Clerk session verification failed");
+        }
+
+        lastProcessedSessionRef.current = sessionId;
+
+        const profile: UserProfile = {
+          ...sessionData.user,
+          sessionId,
+        };
+
+        await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(profile));
+        setUser(profile);
+        SentryTracker.setUser({ id: profile.clerkId, email: profile.email, name: profile.name });
+        const neonSynced = await syncWithNeon(profile);
+        span.setAttribute("user.id", profile.clerkId);
+        span.setAttribute("auth.neon_synced", neonSynced);
+
+        logger.info("User signed in", {
+          user_id: profile.clerkId,
+          auth_provider: "clerk_oauth",
+          neon_synced: neonSynced,
+          duration_ms: Date.now() - startTime,
         });
-      } catch {
-        throw new Error(
-          `Cannot reach Trip Planner server (${BACKEND_URL}) to verify your sign-in. Please ensure the backend server is running.`
-        );
-      }
-
-      const sessionData = await sessionResponse.json().catch(() => null);
-      if (!sessionResponse.ok || !sessionData?.user) {
-        throw new Error(sessionData?.error || "Clerk session verification failed");
-      }
-
-      lastProcessedSessionRef.current = sessionId;
-
-      const profile: UserProfile = {
-        ...sessionData.user,
-        sessionId,
-      };
-
-      await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(profile));
-      setUser(profile);
-      SentryTracker.setUser({ id: profile.clerkId, email: profile.email, name: profile.name });
-      await syncWithNeon(profile);
+      });
     } catch (err: any) {
-      console.error("Error processing Clerk OAuth callback:", err);
+      logger.error("OAuth callback failed", {
+        auth_provider: "clerk_oauth",
+        error_message: err?.message || "Unknown error",
+        duration_ms: Date.now() - startTime,
+      });
+      SentryTracker.captureException(err, { flow: "processCallbackUrl" });
       Alert.alert("Sign-in failed", err?.message || "Could not complete sign in. Please try again.");
     } finally {
       setIsAuthenticating(false);
       isProcessingRef.current = false;
     }
-  };
+  }, [syncWithNeon]);
 
   // Restore stored session & setup Deep Link listeners on launch
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const stored = await AsyncStorage.getItem(USER_STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored) as UserProfile;
-          if (!parsed.sessionId) {
-            await AsyncStorage.removeItem(USER_STORAGE_KEY);
-            return;
+        await startSpan({ op: "auth.session", name: "Restore Auth Session" }, async (span) => {
+          const stored = await AsyncStorage.getItem(USER_STORAGE_KEY);
+          if (stored) {
+            const parsed = JSON.parse(stored) as UserProfile;
+            if (!parsed.sessionId) {
+              span.setAttribute("auth.restored", false);
+              await AsyncStorage.removeItem(USER_STORAGE_KEY);
+              return;
+            }
+
+            const sessionResponse = await fetch(`${BACKEND_URL}/api/auth/clerk-session`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId: parsed.sessionId }),
+            });
+            span.setAttribute("http.response.status_code", sessionResponse.status);
+            const sessionData = await sessionResponse.json().catch(() => null);
+
+            if (!sessionResponse.ok || !sessionData?.user) {
+              span.setAttribute("auth.restored", false);
+              logger.warn("Stored auth session expired or invalid", {
+                status_code: sessionResponse.status,
+              });
+              await AsyncStorage.removeItem(USER_STORAGE_KEY);
+              return;
+            }
+
+            const restoredProfile: UserProfile = {
+              ...sessionData.user,
+              sessionId: parsed.sessionId,
+            };
+            await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(restoredProfile));
+            setUser(restoredProfile);
+            SentryTracker.setUser({
+              id: restoredProfile.clerkId,
+              email: restoredProfile.email,
+              name: restoredProfile.name,
+            });
+            span.setAttribute("auth.restored", true);
+            span.setAttribute("user.id", restoredProfile.clerkId);
+            logger.info("Auth session restored", {
+              user_id: restoredProfile.clerkId,
+            });
+          } else {
+            span.setAttribute("auth.restored", false);
           }
-
-          const sessionResponse = await fetch(`${BACKEND_URL}/api/auth/clerk-session`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sessionId: parsed.sessionId }),
-          });
-          const sessionData = await sessionResponse.json().catch(() => null);
-
-          if (!sessionResponse.ok || !sessionData?.user) {
-            await AsyncStorage.removeItem(USER_STORAGE_KEY);
-            return;
-          }
-
-          const restoredProfile: UserProfile = {
-            ...sessionData.user,
-            sessionId: parsed.sessionId,
-          };
-          await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(restoredProfile));
-          setUser(restoredProfile);
-          SentryTracker.setUser({
-            id: restoredProfile.clerkId,
-            email: restoredProfile.email,
-            name: restoredProfile.name,
-          });
-        }
-      } catch (err) {
-        console.warn("Failed to restore auth session:", err);
+        });
+      } catch (err: any) {
+        logger.warn("Failed to restore auth session", {
+          error_message: err?.message || "Unknown error",
+        });
       } finally {
         setIsInitialLoading(false);
       }
@@ -192,7 +230,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       subscription.remove();
     };
-  }, []);
+  }, [processCallbackUrl]);
 
   const startOAuthFlow = async (strategy: "oauth_google" | "oauth_apple") => {
     setIsAuthenticating(true);
@@ -217,13 +255,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (authResult.type === "success" && authResult.url) {
           await processCallbackUrl(authResult.url);
         } else if (authResult.type === "cancel" || authResult.type === "dismiss") {
+          logger.info("OAuth flow dismissed by user", {
+            auth_provider: strategy,
+            result_type: authResult.type,
+          });
           setIsAuthenticating(false);
         }
       } else {
         await Linking.openURL(oauthUrl);
       }
     } catch (err: any) {
-      console.warn(`[OAuth] Error starting ${strategy} flow:`, err);
+      logger.error("Failed to launch OAuth flow", {
+        auth_provider: strategy,
+        error_message: err?.message || "Unknown error",
+      });
+      SentryTracker.captureException(err, { flow: "startOAuthFlow", strategy });
       Alert.alert("Sign-in error", err?.message || "Could not launch sign-in. Please try again.");
       setIsAuthenticating(false);
     }
@@ -238,16 +284,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const signOut = async () => {
+    const signedOutUserId = user?.clerkId;
     try {
       await AsyncStorage.removeItem(USER_STORAGE_KEY);
       setUser(null);
       lastProcessedSessionRef.current = null;
       SentryTracker.setUser(null);
+      logger.info("User signed out", {
+        user_id: signedOutUserId || "unknown",
+      });
       if (await InAppBrowser.isAvailable()) {
         InAppBrowser.closeAuth();
       }
-    } catch (err) {
-      console.warn("Error signing out:", err);
+    } catch (err: any) {
+      logger.error("Error signing out", {
+        user_id: signedOutUserId || "unknown",
+        error_message: err?.message || "Unknown error",
+      });
+      SentryTracker.captureException(err, { flow: "signOut" });
     }
   };
 

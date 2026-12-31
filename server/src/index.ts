@@ -1,6 +1,6 @@
+import "./instrument.js";
 import express from "express";
 import cors from "cors";
-import * as dotenv from "dotenv";
 import * as Sentry from "@sentry/node";
 import { serve } from "inngest/express";
 import { inngest } from "./inngest/client.js";
@@ -18,17 +18,6 @@ import {
   syncUserUpdated,
   syncUserDeleted,
 } from "./inngest/functions.js";
-
-dotenv.config();
-
-// Sentry Observability
-if (process.env.SENTRY_DSN) {
-  Sentry.init({
-    dsn: process.env.SENTRY_DSN,
-    tracesSampleRate: 1.0,
-  });
-  console.log("🛡️ Sentry initialized for Backend API");
-}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -100,6 +89,9 @@ app.use("/api/auth", authRouter);
 app.use("/api/webhooks", webhooksRouter);
 
 // Global Error Handler
+if (process.env.SENTRY_DSN) {
+  Sentry.setupExpressErrorHandler(app);
+}
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error("Unhandled server error:", err);
   if (process.env.SENTRY_DSN) {

@@ -37,6 +37,7 @@ exports.POPULAR_DESTINATION_COVERS = void 0;
 exports.buildOptimizedImageUrl = buildOptimizedImageUrl;
 exports.getDestinationCover = getDestinationCover;
 exports.uploadTripCoverToImageKit = uploadTripCoverToImageKit;
+exports.deleteImageFromImageKitByUrl = deleteImageFromImageKitByUrl;
 const dotenv = __importStar(require("dotenv"));
 dotenv.config();
 const urlEndpoint = process.env.IMAGEKIT_URL_ENDPOINT || "https://ik.imagekit.io/kecd9eczf";
@@ -72,7 +73,7 @@ exports.POPULAR_DESTINATION_COVERS = {
     paris: "https://images.unsplash.com/photo-1502602898657-3e91760cbb34?auto=format&fit=crop&w=1200&q=80",
     default: "https://images.unsplash.com/photo-1488646953014-85cb44e25828?auto=format&fit=crop&w=1200&q=80",
 };
-async function getDestinationCover(destination) {
+async function resolveDestinationSourceUrl(destination) {
     const accessKey = process.env.UNSPLASH_ACCESS_KEY;
     if (accessKey) {
         try {
@@ -102,19 +103,38 @@ async function getDestinationCover(destination) {
     }
     return exports.POPULAR_DESTINATION_COVERS.default;
 }
+async function getDestinationCover(destination) {
+    const sourceUrl = await resolveDestinationSourceUrl(destination);
+    if (!process.env.IMAGEKIT_PRIVATE_KEY) {
+        return sourceUrl;
+    }
+    try {
+        const slug = destination
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "") || "destination";
+        const fileName = `auto-${slug}-${Date.now()}.jpg`;
+        return await uploadTripCoverToImageKit(sourceUrl, fileName);
+    }
+    catch (err) {
+        console.warn("ImageKit auto-cover upload failed, using source URL:", err);
+        return sourceUrl;
+    }
+}
 /**
- * Uploads a base64 image to ImageKit and returns an optimized WebP URL
+ * Uploads a base64 image or remote URL to ImageKit and returns an optimized WebP URL
  */
-async function uploadTripCoverToImageKit(base64Data, fileName, mimeType = "image/jpeg") {
+async function uploadTripCoverToImageKit(fileOrBase64, fileName, mimeType = "image/jpeg") {
     const privateKey = process.env.IMAGEKIT_PRIVATE_KEY;
     if (!privateKey) {
         throw new Error("IMAGEKIT_PRIVATE_KEY is not configured");
     }
-    const dataUri = base64Data.startsWith("data:")
-        ? base64Data
-        : `data:${mimeType};base64,${base64Data}`;
+    const isRemoteUrl = /^https?:\/\//i.test(fileOrBase64);
+    const filePayload = isRemoteUrl || fileOrBase64.startsWith("data:")
+        ? fileOrBase64
+        : `data:${mimeType};base64,${fileOrBase64}`;
     const formData = new FormData();
-    formData.append("file", dataUri);
+    formData.append("file", filePayload);
     formData.append("fileName", fileName);
     formData.append("folder", "/trip-covers");
     formData.append("useUniqueFileName", "true");
@@ -140,4 +160,45 @@ async function uploadTripCoverToImageKit(base64Data, fileName, mimeType = "image
         quality: 80,
         format: "webp",
     });
+}
+/**
+ * Deletes an uploaded trip cover from ImageKit if the URL belongs to our ImageKit endpoint
+ */
+async function deleteImageFromImageKitByUrl(imageUrl) {
+    const privateKey = process.env.IMAGEKIT_PRIVATE_KEY;
+    if (!privateKey || !imageUrl)
+        return;
+    const cleanEndpoint = urlEndpoint.replace(/\/+$/, "");
+    if (!imageUrl.startsWith(cleanEndpoint))
+        return;
+    try {
+        const withoutQuery = imageUrl.split("?")[0];
+        const relativePath = withoutQuery.slice(cleanEndpoint.length);
+        const segments = relativePath.split("/").filter(Boolean);
+        const fileName = segments.pop();
+        if (!fileName)
+            return;
+        const folderPath = segments.length > 0 ? `/${segments.join("/")}` : "/";
+        const authHeader = `Basic ${Buffer.from(`${privateKey}:`).toString("base64")}`;
+        const listUrl = `https://api.imagekit.io/v1/files?path=${encodeURIComponent(folderPath)}&limit=100`;
+        const listRes = await fetch(listUrl, {
+            headers: { Authorization: authHeader },
+        });
+        if (!listRes.ok)
+            return;
+        const files = (await listRes.json());
+        const match = files.find((f) => f.filePath === relativePath || f.name === fileName);
+        if (!match?.fileId)
+            return;
+        const delRes = await fetch(`https://api.imagekit.io/v1/files/${encodeURIComponent(match.fileId)}`, {
+            method: "DELETE",
+            headers: { Authorization: authHeader },
+        });
+        if (!delRes.ok) {
+            console.warn(`ImageKit file delete failed (${delRes.status}) for ${relativePath}`);
+        }
+    }
+    catch (err) {
+        console.warn("ImageKit file cleanup note:", err);
+    }
 }
